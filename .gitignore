@@ -1,0 +1,32 @@
+# Flutter and Dart generated files
+.dart_tool/
+.packages
+.pub-cache/
+.flutter-plugins
+.flutter-plugins-dependencies
+build/
+**/build/
+
+# Android/Gradle machine-specific files
+android/.gradle/
+android/local.properties
+android/key.properties
+
+# Local SDKs, caches, and signing material
+work/
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+key.properties
+
+# IDE and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Built app packages are attached to GitHub Releases instead
+*.apk
+*.aab
