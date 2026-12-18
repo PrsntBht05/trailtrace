@@ -8,18 +8,29 @@ import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.hardware.GeomagneticField
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.widget.Toast
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileInputStream
 import java.util.concurrent.Executors
 
 private const val UPDATE_CHANNEL = "app.trailtrace/updates"
+private const val COMPASS_EVENTS_CHANNEL = "app.trailtrace/compass/events"
+private const val COMPASS_LOCATION_CHANNEL = "app.trailtrace/compass/location"
 
-class MainActivity : FlutterActivity() {
+class MainActivity : FlutterActivity(), EventChannel.StreamHandler, SensorEventListener {
     private val installerExecutor = Executors.newSingleThreadExecutor()
+    private var compassEventSink: EventChannel.EventSink? = null
+    private var compassSensorManager: SensorManager? = null
+    private var compassLocation: Triple<Double, Double, Double>? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -98,6 +109,64 @@ class MainActivity : FlutterActivity() {
                     }
                 }
             }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, COMPASS_LOCATION_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                if (call.method == "setCompassLocation") {
+                    val latitude = call.argument<Double>("latitude")
+                    val longitude = call.argument<Double>("longitude")
+                    val altitude = call.argument<Double>("altitude") ?: 0.0
+                    if (latitude == null || longitude == null) {
+                        result.error("invalid_location", "A GPS location is required for compass correction.", null)
+                    } else {
+                        compassLocation = Triple(latitude, longitude, altitude)
+                        result.success(null)
+                    }
+                } else {
+                    result.notImplemented()
+                }
+            }
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, COMPASS_EVENTS_CHANNEL)
+            .setStreamHandler(this)
+    }
+
+    override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+        compassEventSink = events
+        val manager = getSystemService(SENSOR_SERVICE) as SensorManager
+        compassSensorManager = manager
+        val sensor = manager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+        if (sensor == null) {
+            events?.error("compass_unavailable", "This phone does not provide a compass sensor.", null)
+            return
+        }
+        manager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_UI)
+    }
+
+    override fun onCancel(arguments: Any?) {
+        compassSensorManager?.unregisterListener(this)
+        compassEventSink = null
+    }
+
+    override fun onSensorChanged(event: SensorEvent?) {
+        if (event == null || event.sensor.type != Sensor.TYPE_ROTATION_VECTOR) return
+        val rotationMatrix = FloatArray(9)
+        SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
+        val orientation = FloatArray(3)
+        SensorManager.getOrientation(rotationMatrix, orientation)
+        var heading = Math.toDegrees(orientation[0].toDouble())
+        val location = compassLocation
+        if (location != null) {
+            heading += GeomagneticField(
+                location.first.toFloat(),
+                location.second.toFloat(),
+                location.third.toFloat(),
+                System.currentTimeMillis()
+            ).declination.toDouble()
+        }
+        compassEventSink?.success((heading % 360.0 + 360.0) % 360.0)
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
+        // Android reports compass accuracy through calibration prompts at system level.
     }
 }
 

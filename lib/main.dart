@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -20,6 +21,8 @@ const _styleUrl = 'https://tiles.openfreemap.org/styles/liberty';
 const _maxDownloadBytes = 50 * 1024 * 1024;
 const _maxEstimatedTiles = 900;
 const _offlineTileLimit = 900;
+const _compassEvents = EventChannel('app.trailtrace/compass/events');
+const _compassMethods = MethodChannel('app.trailtrace/compass/location');
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -85,18 +88,35 @@ class FieldMapScreen extends StatefulWidget {
 
 class _FieldMapScreenState extends State<FieldMapScreen> {
   MapLibreMapController? _mapController;
-  Circle? _locationCircle;
+  Symbol? _locationArrow;
   Line? _trackLine;
+  Fill? _downloadPreview;
+  Uint8List? _arrowImage;
+  bool _arrowImageInstalled = false;
   bool _mapStyleLoaded = false;
   StreamSubscription<Position>? _gpsSubscription;
+  StreamSubscription<dynamic>? _compassSubscription;
+  Timer? _annotationRefreshTimer;
+  Timer? _fixWatchdogTimer;
+  Timer? _trackSaveTimer;
   SharedPreferences? _preferences;
   Position? _position;
+  LatLng? _downloadCenter;
+  double _compassHeading = 0;
+  DateTime? _lastFixAt;
+  DateTime? _lastFollowAt;
+  DateTime? _lastTrackRenderAt;
+  int _renderedTrackPointCount = 0;
   final List<TrackPoint> _track = [];
   List<OfflineRegion> _regions = [];
   bool _recording = false;
   bool _follow = false;
   bool _offlineOnly = false;
+  bool _outsideOfflineCoverage = false;
+  bool _selectingDownloadCenter = false;
   bool _busy = false;
+  bool _refreshingAnnotations = false;
+  bool _annotationRefreshAgain = false;
   double _radiusKm = 2;
   double _downloadProgress = 0;
   int _downloadBytes = 0;
@@ -116,7 +136,32 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
   void initState() {
     super.initState();
     _initialize();
+    _compassSubscription = _compassEvents.receiveBroadcastStream().listen(
+      _onCompassHeading,
+      onError: (_) {},
+    );
     unawaited(_checkForUpdates(silent: true));
+  }
+
+  void _onCompassHeading(dynamic value) {
+    if (value is! num) return;
+    final heading = (value.toDouble() % 360 + 360) % 360;
+    final difference = ((heading - _compassHeading + 540) % 360) - 180;
+    if (difference.abs() < 1.5) return;
+    _compassHeading = heading;
+    _scheduleAnnotationRefresh();
+  }
+
+  Future<void> _sendCompassLocation(Position position) async {
+    try {
+      await _compassMethods.invokeMethod<void>('setCompassLocation', {
+        'latitude': position.latitude,
+        'longitude': position.longitude,
+        'altitude': position.altitude.isFinite ? position.altitude : 0,
+      });
+    } on PlatformException {
+      // Compass heading remains magnetic if true-north correction is unavailable.
+    }
   }
 
   Future<void> _initialize() async {
@@ -135,7 +180,7 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
         if (started != null) _trackStarted = DateTime.tryParse(started);
       }
       await setHttpHeaders(const {
-        'User-Agent': 'TrailTrace/1.2 (Android offline field map)',
+        'User-Agent': 'TrailTrace/1.3 (Android offline field map)',
       });
       await setOfflineMaxConcurrentRequests(
         maxRequests: 3,
@@ -154,6 +199,8 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
   Future<void> _refreshRegions() async {
     try {
       _regions = await getListOfRegions();
+      _outsideOfflineCoverage =
+          _position != null && !_positionIsInSavedRegion(_position);
       if (mounted) setState(() {});
     } catch (error) {
       _showMessage('Could not list saved map areas: $error');
@@ -286,14 +333,18 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
         ),
       );
       if (!mounted) return;
-      setState(() => _position = current);
+      setState(() {
+        _position = current;
+        _downloadCenter ??= LatLng(current.latitude, current.longitude);
+      });
+      unawaited(_sendCompassLocation(current));
       await _mapController?.animateCamera(
         CameraUpdate.newLatLngZoom(
           LatLng(current.latitude, current.longitude),
           14,
         ),
       );
-      await _refreshAnnotations();
+      _scheduleAnnotationRefresh();
       _showMessage(
         'GPS fix ready. ${_coordinate(current.latitude)}, ${_coordinate(current.longitude)}',
       );
@@ -302,10 +353,70 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
     }
   }
 
+  void _toggleCenterSelection() {
+    setState(() => _selectingDownloadCenter = !_selectingDownloadCenter);
+    _showMessage(
+      _selectingDownloadCenter
+          ? 'Tap anywhere on the map to choose the offline map center.'
+          : 'Map center selection cancelled.',
+    );
+  }
+
+  void _onMapTap(LatLng coordinates) {
+    if (!_selectingDownloadCenter) return;
+    setState(() {
+      _downloadCenter = coordinates;
+      _selectingDownloadCenter = false;
+    });
+    _scheduleAnnotationRefresh();
+    _showMessage(
+      'Offline map center set to ${_coordinate(coordinates.latitude)}, ${_coordinate(coordinates.longitude)}.',
+    );
+  }
+
+  void _useMyLocationAsDownloadCenter() {
+    final position = _position;
+    if (position == null) {
+      _showMessage('Find your location first, then use it as the map center.');
+      return;
+    }
+    setState(() {
+      _downloadCenter = LatLng(position.latitude, position.longitude);
+      _selectingDownloadCenter = false;
+    });
+    _scheduleAnnotationRefresh();
+  }
+
+  Future<void> _reloadMap() async {
+    final controller = _mapController;
+    if (controller == null) return;
+    setState(() {
+      _mapStyleLoaded = false;
+      _arrowImageInstalled = false;
+      _locationArrow = null;
+      _trackLine = null;
+      _downloadPreview = null;
+      _lastTrackRenderAt = null;
+      _renderedTrackPointCount = 0;
+    });
+    try {
+      await controller.setStyle(_styleUrl);
+      _showMessage('Reloading the map. Your route and saved areas are kept.');
+    } catch (_) {
+      _showMessage(
+        'Could not reload the map. Check the saved area or connection.',
+      );
+    }
+  }
+
   Future<void> _toggleRecording() async {
     if (_recording) {
       await _gpsSubscription?.cancel();
       _gpsSubscription = null;
+      _fixWatchdogTimer?.cancel();
+      _fixWatchdogTimer = null;
+      _trackSaveTimer?.cancel();
+      _trackSaveTimer = null;
       if (mounted)
         setState(() {
           _recording = false;
@@ -320,13 +431,31 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
       return;
     }
     if (!await _ensureLocationPermission()) return;
+    final previousLine = _trackLine;
+    if (previousLine != null) {
+      try {
+        await _mapController?.removeLine(previousLine);
+      } catch (_) {
+        // The map style may have been reloading while the previous route was cleared.
+      }
+    }
+    _trackLine = null;
+    _renderedTrackPointCount = 0;
+    _lastTrackRenderAt = null;
     setState(() {
       _recording = true;
       _follow = true;
       _track.clear();
       _trackStarted = DateTime.now();
+      _lastFixAt = null;
+      _lastFollowAt = null;
       _statusMessage =
           'Recording locally. Keep TrailTrace open for continuous GPS updates.';
+    });
+    unawaited(_saveTrack());
+    _fixWatchdogTimer?.cancel();
+    _fixWatchdogTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (mounted && _recording) setState(() {});
     });
     await _preferences?.setString(
       'track.started',
@@ -334,13 +463,16 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
     );
     _gpsSubscription =
         Geolocator.getPositionStream(
-          locationSettings: const LocationSettings(
+          locationSettings: AndroidSettings(
             accuracy: LocationAccuracy.bestForNavigation,
-            distanceFilter: 5,
+            distanceFilter: 2,
+            intervalDuration: const Duration(seconds: 1),
+            maxUpdateAge: const Duration(seconds: 1),
           ),
         ).listen(
           (position) {
             if (!mounted) return;
+            _lastFixAt = DateTime.now();
             final point = TrackPoint(
               lat: position.latitude,
               lon: position.longitude,
@@ -349,6 +481,8 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
             );
             setState(() {
               _position = position;
+              _outsideOfflineCoverage = !_positionIsInSavedRegion(position);
+              _downloadCenter ??= LatLng(position.latitude, position.longitude);
               if (_track.isEmpty ||
                   _distance(
                         _track.last.lat,
@@ -360,8 +494,9 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
                 _track.add(point);
               }
             });
-            unawaited(_refreshAnnotations());
-            unawaited(_saveTrack());
+            unawaited(_sendCompassLocation(position));
+            _scheduleAnnotationRefresh();
+            _scheduleTrackSave();
             if (_follow) {
               unawaited(_followTo(position.latitude, position.longitude));
             }
@@ -380,7 +515,21 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
     );
   }
 
+  void _scheduleTrackSave() {
+    if (_trackSaveTimer?.isActive == true) return;
+    _trackSaveTimer = Timer(const Duration(seconds: 3), () {
+      _trackSaveTimer = null;
+      unawaited(_saveTrack());
+    });
+  }
+
   Future<void> _followTo(double lat, double lon) async {
+    final now = DateTime.now();
+    if (_lastFollowAt != null &&
+        now.difference(_lastFollowAt!) < const Duration(seconds: 2)) {
+      return;
+    }
+    _lastFollowAt = now;
     await _mapController?.animateCamera(
       CameraUpdate.newLatLngZoom(LatLng(lat, lon), 16),
     );
@@ -388,45 +537,156 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
 
   Future<void> _onStyleLoaded() async {
     _mapStyleLoaded = true;
-    await _refreshAnnotations();
+    _arrowImageInstalled = false;
+    _scheduleAnnotationRefresh();
+  }
+
+  void _scheduleAnnotationRefresh() {
+    if (_annotationRefreshTimer?.isActive == true) return;
+    _annotationRefreshTimer = Timer(const Duration(milliseconds: 700), () {
+      _annotationRefreshTimer = null;
+      unawaited(_refreshAnnotations());
+    });
   }
 
   Future<void> _refreshAnnotations() async {
     final controller = _mapController;
     if (!_mapStyleLoaded || controller == null || !mounted) return;
+    if (_refreshingAnnotations) {
+      _annotationRefreshAgain = true;
+      return;
+    }
+    _refreshingAnnotations = true;
     try {
-      final position = _position;
-      if (position != null) {
-        final options = CircleOptions(
-          geometry: LatLng(position.latitude, position.longitude),
-          circleColor: '#1677F2',
-          circleRadius: 8,
-          circleStrokeColor: '#FFFFFF',
-          circleStrokeWidth: 3,
-        );
-        if (_locationCircle == null) {
-          _locationCircle = await controller.addCircle(options);
-        } else {
-          await controller.updateCircle(_locationCircle!, options);
+      do {
+        _annotationRefreshAgain = false;
+        if (!_arrowImageInstalled) {
+          final arrowImage = _arrowImage ??= await _createLocationArrowImage();
+          await controller.addImage('trailtrace-location-arrow', arrowImage);
+          _arrowImageInstalled = true;
         }
-      }
-      if (_track.length > 1) {
-        final options = LineOptions(
-          geometry: _track
-              .map((point) => LatLng(point.lat, point.lon))
-              .toList(),
-          lineColor: '#D96C3B',
-          lineWidth: 4,
-        );
-        if (_trackLine == null) {
-          _trackLine = await controller.addLine(options);
-        } else {
-          await controller.updateLine(_trackLine!, options);
+        final position = _position;
+        if (position != null) {
+          final options = SymbolOptions(
+            geometry: LatLng(position.latitude, position.longitude),
+            iconImage: 'trailtrace-location-arrow',
+            iconAnchor: 'center',
+            iconRotate: _compassHeading,
+            iconSize: 1,
+          );
+          if (_locationArrow == null) {
+            _locationArrow = await controller.addSymbol(options);
+          } else {
+            await controller.updateSymbol(_locationArrow!, options);
+          }
         }
-      }
+        final now = DateTime.now();
+        final trackNeedsRendering =
+            _track.length > 1 &&
+            _track.length != _renderedTrackPointCount &&
+            (_lastTrackRenderAt == null ||
+                now.difference(_lastTrackRenderAt!) >=
+                    const Duration(seconds: 2));
+        if (trackNeedsRendering) {
+          final options = LineOptions(
+            geometry: _visibleTrackGeometry(),
+            lineColor: '#D96C3B',
+            lineWidth: 4,
+          );
+          if (_trackLine == null) {
+            _trackLine = await controller.addLine(options);
+          } else {
+            await controller.updateLine(_trackLine!, options);
+          }
+          _lastTrackRenderAt = now;
+          _renderedTrackPointCount = _track.length;
+        }
+        final center = _downloadCenter;
+        if (center != null) {
+          final bounds = _boundsAround(
+            center.latitude,
+            center.longitude,
+            _radiusKm,
+          );
+          final southwest = bounds.southwest;
+          final northeast = bounds.northeast;
+          final options = FillOptions(
+            geometry: [
+              [
+                southwest,
+                LatLng(southwest.latitude, northeast.longitude),
+                northeast,
+                LatLng(northeast.latitude, southwest.longitude),
+                southwest,
+              ],
+            ],
+            fillColor: '#1677F2',
+            fillOpacity: .12,
+            fillOutlineColor: '#1677F2',
+          );
+          if (_downloadPreview == null) {
+            _downloadPreview = await controller.addFill(options);
+          } else {
+            await controller.updateFill(_downloadPreview!, options);
+          }
+        }
+      } while (_annotationRefreshAgain && mounted);
     } catch (error) {
       _statusMessage = 'Map overlay could not update: $error';
+    } finally {
+      _refreshingAnnotations = false;
     }
+  }
+
+  Future<Uint8List> _createLocationArrowImage() async {
+    const size = 72.0;
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    final path = Path()
+      ..moveTo(size / 2, 4)
+      ..lineTo(size - 9, size - 7)
+      ..lineTo(size / 2, size - 20)
+      ..lineTo(9, size - 7)
+      ..close();
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = Colors.white
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 8
+        ..strokeJoin = StrokeJoin.round,
+    );
+    canvas.drawPath(path, Paint()..color = const Color(0xFF1677F2));
+    final picture = recorder.endRecording();
+    final image = await picture.toImage(size.toInt(), size.toInt());
+    final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+    image.dispose();
+    picture.dispose();
+    return bytes!.buffer.asUint8List();
+  }
+
+  List<LatLng> _visibleTrackGeometry() {
+    if (_track.length <= 2) {
+      return _track.map((point) => LatLng(point.lat, point.lon)).toList();
+    }
+    final visible = <LatLng>[LatLng(_track.first.lat, _track.first.lon)];
+    var lastLat = _track.first.lat;
+    var lastLon = _track.first.lon;
+    for (var index = 1; index < _track.length - 1; index++) {
+      final point = _track[index];
+      if (_distance(lastLat, lastLon, point.lat, point.lon) >= 8) {
+        visible.add(LatLng(point.lat, point.lon));
+        lastLat = point.lat;
+        lastLon = point.lon;
+      }
+    }
+    final last = _track.last;
+    final end = LatLng(last.lat, last.lon);
+    if (visible.last.latitude != end.latitude ||
+        visible.last.longitude != end.longitude) {
+      visible.add(end);
+    }
+    return visible;
   }
 
   Future<void> _exportGpx() async {
@@ -458,18 +718,19 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
 
   Future<void> _downloadMap() async {
     final position = _position;
-    if (position == null) {
+    final center =
+        _downloadCenter ??
+        (position == null
+            ? null
+            : LatLng(position.latitude, position.longitude));
+    if (center == null) {
       _showMessage(
-        'Tap Find my location first, then download the map area around you.',
+        'Choose a point on the map or find your location before downloading.',
       );
       return;
     }
     if (_busy || _offlineOnly) return;
-    final bounds = _boundsAround(
-      position.latitude,
-      position.longitude,
-      _radiusKm,
-    );
+    final bounds = _boundsAround(center.latitude, center.longitude, _radiusKm);
     final estimate = _estimateTiles(bounds);
     if (estimate > _maxEstimatedTiles) {
       _showMessage(
@@ -499,7 +760,7 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
         definition,
         metadata: {
           'name':
-              'Near ${position.latitude.toStringAsFixed(3)}, ${position.longitude.toStringAsFixed(3)} · ${_radiusKm.toStringAsFixed(0)} km',
+              'Area ${center.latitude.toStringAsFixed(3)}, ${center.longitude.toStringAsFixed(3)} · ${_radiusKm.toStringAsFixed(1)} km radius',
           'created': DateTime.now().toIso8601String(),
         },
         onEvent: (event) {
@@ -625,12 +886,29 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
 
   Future<void> _setOfflineOnly(bool value) async {
     await setOffline(value);
-    setState(() => _offlineOnly = value);
+    setState(() {
+      _offlineOnly = value;
+      _outsideOfflineCoverage =
+          _position != null && !_positionIsInSavedRegion(_position);
+    });
     _showMessage(
-      value
+      value && _position != null && _outsideOfflineCoverage
+          ? 'Offline-only mode is on, but your location is outside saved map areas. The map may be blank here.'
+          : value
           ? 'Offline-only mode on. Maps use saved areas and local cache.'
           : 'Map connection restored.',
     );
+  }
+
+  bool _positionIsInSavedRegion(Position? position) {
+    if (position == null) return false;
+    return _regions.any((region) {
+      final bounds = region.definition.bounds;
+      return position.latitude >= bounds.southwest.latitude &&
+          position.latitude <= bounds.northeast.latitude &&
+          position.longitude >= bounds.southwest.longitude &&
+          position.longitude <= bounds.northeast.longitude;
+    });
   }
 
   void _showSavedMaps() {
@@ -735,6 +1013,11 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
   @override
   void dispose() {
     _gpsSubscription?.cancel();
+    _compassSubscription?.cancel();
+    _annotationRefreshTimer?.cancel();
+    _fixWatchdogTimer?.cancel();
+    _trackSaveTimer?.cancel();
+    if (_recording) unawaited(_saveTrack());
     unawaited(setOffline(false));
     super.dispose();
   }
@@ -827,6 +1110,7 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
                   styleString: _styleUrl,
                   onMapCreated: (controller) => _mapController = controller,
                   onStyleLoadedCallback: _onStyleLoaded,
+                  onMapClick: (_, coordinates) => _onMapTap(coordinates),
                   minMaxZoomPreference: const MinMaxZoomPreference(2, 16),
                   compassEnabled: true,
                   logoEnabled: true,
@@ -840,20 +1124,80 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
                   child: _MapStatusBadge(
                     offline: _offlineOnly,
                     saved: _regions.isNotEmpty,
+                    outsideSavedArea: _outsideOfflineCoverage,
                   ),
                 ),
                 Positioned(
                   right: 14,
                   top: 14,
-                  child: FloatingActionButton.small(
-                    heroTag: 'locate',
-                    onPressed: _locate,
-                    backgroundColor: Colors.white,
-                    foregroundColor: _forest,
-                    child: const Icon(Icons.my_location),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      FloatingActionButton.small(
+                        heroTag: 'choose-map-center',
+                        onPressed: _toggleCenterSelection,
+                        tooltip: _selectingDownloadCenter
+                            ? 'Cancel choosing map center'
+                            : 'Choose offline map area',
+                        backgroundColor: _selectingDownloadCenter
+                            ? _mint
+                            : Colors.white,
+                        foregroundColor: _forest,
+                        child: Icon(
+                          _selectingDownloadCenter
+                              ? Icons.close
+                              : Icons.add_location_alt_outlined,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      FloatingActionButton.small(
+                        heroTag: 'reload-map',
+                        onPressed: _reloadMap,
+                        tooltip: 'Reload map',
+                        backgroundColor: Colors.white,
+                        foregroundColor: _forest,
+                        child: const Icon(Icons.refresh),
+                      ),
+                      const SizedBox(height: 8),
+                      FloatingActionButton.small(
+                        heroTag: 'locate',
+                        onPressed: _locate,
+                        tooltip: 'Find my location',
+                        backgroundColor: Colors.white,
+                        foregroundColor: _forest,
+                        child: const Icon(Icons.my_location),
+                      ),
+                    ],
                   ),
                 ),
-                if (position == null)
+                if (_selectingDownloadCenter)
+                  Positioned(
+                    left: 18,
+                    right: 18,
+                    bottom: 20,
+                    child: Card(
+                      elevation: 4,
+                      color: Colors.white.withValues(alpha: .96),
+                      child: const Padding(
+                        padding: EdgeInsets.all(14),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.add_location_alt_outlined,
+                              color: _forest,
+                            ),
+                            SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                'Tap the map to place the center of your offline download.',
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                if (position == null && !_selectingDownloadCenter)
                   Positioned(
                     left: 18,
                     right: 18,
@@ -892,6 +1236,35 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
 
   Widget _buildInfoPanel(Position? position, Duration elapsed) {
     final dist = _trackDistance();
+    final downloadCenter =
+        _downloadCenter ??
+        (position == null
+            ? null
+            : LatLng(position.latitude, position.longitude));
+    final estimatedTiles = downloadCenter == null
+        ? 0
+        : _estimateTiles(
+            _boundsAround(
+              downloadCenter.latitude,
+              downloadCenter.longitude,
+              _radiusKm,
+            ),
+          );
+    final estimatedBytes = estimatedTiles * 30 * 1024;
+    final altitude = position?.altitude;
+    final oxygenAvailability = altitude != null && altitude.isFinite
+        ? _oxygenAvailabilityPercent(altitude)
+        : null;
+    final fixAge = _lastFixAt == null
+        ? null
+        : DateTime.now().difference(_lastFixAt!);
+    final gpsLabel = position == null
+        ? (_recording ? 'WAITING FOR GPS' : 'GPS LOCATION OFF')
+        : _recording && (fixAge == null || fixAge > const Duration(seconds: 15))
+        ? 'GPS FIX STALE'
+        : position.accuracy > 25
+        ? 'GPS WEAK ±${position.accuracy.round()} m'
+        : 'GPS ±${position.accuracy.round()} m';
     return Container(
       color: Colors.white,
       padding: const EdgeInsets.fromLTRB(16, 13, 16, 18),
@@ -929,16 +1302,19 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
             Row(
               children: [
                 Icon(
-                  Icons.gps_not_fixed,
+                  _recording &&
+                          (fixAge == null ||
+                              fixAge > const Duration(seconds: 15))
+                      ? Icons.gps_off
+                      : Icons.gps_not_fixed,
                   size: 15,
                   color: _forest.withValues(alpha: .75),
                 ),
                 const SizedBox(width: 5),
                 Expanded(
+                  flex: 4,
                   child: Text(
-                    position == null
-                        ? 'GPS LOCATION OFF'
-                        : 'GPS ±${position.accuracy.round()} m',
+                    gpsLabel,
                     style: const TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w700,
@@ -947,6 +1323,22 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
                     ),
                   ),
                 ),
+                const SizedBox(width: 5),
+                Expanded(
+                  flex: 3,
+                  child: Text(
+                    oxygenAvailability == null
+                        ? 'O₂ AVAIL. —'
+                        : 'O₂ AVAIL. ~${oxygenAvailability.round()}%',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w800,
+                      color: _forest,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 5),
                 Text(
                   '${_track.length} FIXES',
                   style: const TextStyle(
@@ -957,6 +1349,14 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
                 ),
               ],
             ),
+            if (oxygenAvailability != null)
+              const Padding(
+                padding: EdgeInsets.only(top: 2),
+                child: Text(
+                  'Altitude-based estimate relative to sea level; not measured air oxygen percentage.',
+                  style: TextStyle(fontSize: 9, color: Colors.black54),
+                ),
+              ),
             const SizedBox(height: 12),
             if (_statusMessage != null)
               Padding(
@@ -1030,21 +1430,26 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
                     child: DropdownButtonFormField<double>(
                       initialValue: _radiusKm,
                       decoration: const InputDecoration(
-                        labelText: 'Area around me',
+                        labelText: 'Area radius',
                         isDense: true,
                         border: OutlineInputBorder(),
                       ),
-                      items: const [1.0, 2.0, 3.0]
+                      items: const [0.5, 1.0, 2.0, 3.0]
                           .map(
                             (km) => DropdownMenuItem(
                               value: km,
-                              child: Text('${km.toStringAsFixed(0)} km radius'),
+                              child: Text(
+                                '${km.toStringAsFixed(km < 1 ? 1 : 0)} km radius',
+                              ),
                             ),
                           )
                           .toList(),
                       onChanged: _busy || _offlineOnly
                           ? null
-                          : (value) => setState(() => _radiusKm = value ?? 2),
+                          : (value) {
+                              setState(() => _radiusKm = value ?? 2);
+                              _scheduleAnnotationRefresh();
+                            },
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -1060,10 +1465,32 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
                 ],
               ),
               const SizedBox(height: 3),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      downloadCenter == null
+                          ? 'Choose an area center on the map or locate yourself.'
+                          : 'Center ${downloadCenter.latitude.toStringAsFixed(3)}, ${downloadCenter.longitude.toStringAsFixed(3)} · about ${_formatBytes(estimatedBytes)}',
+                      style: const TextStyle(
+                        fontSize: 10,
+                        color: Colors.black54,
+                      ),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  if (_downloadCenter != null)
+                    TextButton(
+                      onPressed: _useMyLocationAsDownloadCenter,
+                      child: const Text('Use my location'),
+                    ),
+                ],
+              ),
               Text(
                 _offlineOnly
                     ? 'Offline only: no map data will use mobile data.'
-                    : 'Choose a small area, then download before you lose signal.',
+                    : 'Choose a point on the map, then download before you lose signal. Size is a rough estimate.',
                 style: const TextStyle(fontSize: 11, color: Colors.black54),
               ),
             ],
@@ -1118,7 +1545,7 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
     showAboutDialog(
       context: context,
       applicationName: 'TrailTrace',
-      applicationVersion: '1.2.0',
+      applicationVersion: '1.3.0',
       applicationIcon: const Icon(Icons.terrain, color: _forest),
       children: const [
         Text(
@@ -1205,9 +1632,14 @@ class _Readout extends StatelessWidget {
 }
 
 class _MapStatusBadge extends StatelessWidget {
-  const _MapStatusBadge({required this.offline, required this.saved});
+  const _MapStatusBadge({
+    required this.offline,
+    required this.saved,
+    required this.outsideSavedArea,
+  });
   final bool offline;
   final bool saved;
+  final bool outsideSavedArea;
 
   @override
   Widget build(BuildContext context) => DecoratedBox(
@@ -1222,14 +1654,24 @@ class _MapStatusBadge extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           Icon(
-            offline ? Icons.signal_wifi_off : Icons.map_outlined,
+            offline && outsideSavedArea
+                ? Icons.location_off_outlined
+                : offline
+                ? Icons.signal_wifi_off
+                : Icons.map_outlined,
             size: 15,
-            color: offline ? _forest : Colors.black54,
+            color: offline && outsideSavedArea
+                ? Colors.deepOrange
+                : offline
+                ? _forest
+                : Colors.black54,
           ),
           const SizedBox(width: 5),
           Text(
             offline
-                ? 'OFFLINE ONLY'
+                ? outsideSavedArea
+                      ? 'OUTSIDE SAVED MAP'
+                      : 'OFFLINE ONLY'
                 : saved
                 ? 'MAP READY'
                 : 'ONLINE MAP',
@@ -1243,6 +1685,12 @@ class _MapStatusBadge extends StatelessWidget {
       ),
     ),
   );
+}
+
+double _oxygenAvailabilityPercent(double altitudeMeters) {
+  final altitude = altitudeMeters.clamp(-500.0, 11000.0);
+  final pressureRatio = math.pow(1 - 2.25577e-5 * altitude, 5.25588);
+  return (pressureRatio * 100).toDouble();
 }
 
 LatLngBounds _boundsAround(double lat, double lon, double radiusKm) {
