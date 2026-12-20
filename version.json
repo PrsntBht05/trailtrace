@@ -1,7 +1,7 @@
 {
-  "versionName": "1.3.0",
-  "versionCode": 4,
-  "apkUrl": "https://github.com/PrsntBht05/trailtrace/releases/download/v1.3.0/TrailTrace-Android.apk",
-  "sha256": "bf996d676c554bd8df3b62661399af7d445f8e33f653aaa45824ef0f9df89309",
+  "versionName": "1.3.1",
+  "versionCode": 5,
+  "apkUrl": "https://github.com/PrsntBht05/trailtrace/releases/download/v1.3.1/TrailTrace-Android.apk",
+  "sha256": "a18d34616f73a1d15379ef5772051ecaae1bb35248357dfc3b94e73f24701e0b",
   "sizeBytes": 82471183
 }

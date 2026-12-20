@@ -30,7 +30,7 @@ class MainActivity : FlutterActivity(), EventChannel.StreamHandler, SensorEventL
     private val installerExecutor = Executors.newSingleThreadExecutor()
     private var compassEventSink: EventChannel.EventSink? = null
     private var compassSensorManager: SensorManager? = null
-    private var compassLocation: Triple<Double, Double, Double>? = null
+    private var compassDeclination = 0.0
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -118,7 +118,12 @@ class MainActivity : FlutterActivity(), EventChannel.StreamHandler, SensorEventL
                     if (latitude == null || longitude == null) {
                         result.error("invalid_location", "A GPS location is required for compass correction.", null)
                     } else {
-                        compassLocation = Triple(latitude, longitude, altitude)
+                        compassDeclination = GeomagneticField(
+                            latitude.toFloat(),
+                            longitude.toFloat(),
+                            altitude.toFloat(),
+                            System.currentTimeMillis()
+                        ).declination.toDouble()
                         result.success(null)
                     }
                 } else {
@@ -138,7 +143,7 @@ class MainActivity : FlutterActivity(), EventChannel.StreamHandler, SensorEventL
             events?.error("compass_unavailable", "This phone does not provide a compass sensor.", null)
             return
         }
-        manager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_UI)
+        manager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_NORMAL)
     }
 
     override fun onCancel(arguments: Any?) {
@@ -153,15 +158,7 @@ class MainActivity : FlutterActivity(), EventChannel.StreamHandler, SensorEventL
         val orientation = FloatArray(3)
         SensorManager.getOrientation(rotationMatrix, orientation)
         var heading = Math.toDegrees(orientation[0].toDouble())
-        val location = compassLocation
-        if (location != null) {
-            heading += GeomagneticField(
-                location.first.toFloat(),
-                location.second.toFloat(),
-                location.third.toFloat(),
-                System.currentTimeMillis()
-            ).declination.toDouble()
-        }
+        heading += compassDeclination
         compassEventSink?.success((heading % 360.0 + 360.0) % 360.0)
     }
 

@@ -99,6 +99,7 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
   Timer? _annotationRefreshTimer;
   Timer? _fixWatchdogTimer;
   Timer? _trackSaveTimer;
+  Timer? _gpsRetryTimer;
   SharedPreferences? _preferences;
   Position? _position;
   LatLng? _downloadCenter;
@@ -106,6 +107,11 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
   DateTime? _lastFixAt;
   DateTime? _lastFollowAt;
   DateTime? _lastTrackRenderAt;
+  LatLng? _lastFollowCenter;
+  LatLng? _renderedArrowPosition;
+  LatLng? _renderedPreviewCenter;
+  double? _renderedArrowHeading;
+  double? _renderedPreviewRadiusKm;
   int _renderedTrackPointCount = 0;
   final List<TrackPoint> _track = [];
   List<OfflineRegion> _regions = [];
@@ -117,6 +123,7 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
   bool _busy = false;
   bool _refreshingAnnotations = false;
   bool _annotationRefreshAgain = false;
+  bool _cameraAnimating = false;
   double _radiusKm = 2;
   double _downloadProgress = 0;
   int _downloadBytes = 0;
@@ -396,6 +403,10 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
       _locationArrow = null;
       _trackLine = null;
       _downloadPreview = null;
+      _renderedArrowPosition = null;
+      _renderedArrowHeading = null;
+      _renderedPreviewCenter = null;
+      _renderedPreviewRadiusKm = null;
       _lastTrackRenderAt = null;
       _renderedTrackPointCount = 0;
     });
@@ -415,6 +426,8 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
       _gpsSubscription = null;
       _fixWatchdogTimer?.cancel();
       _fixWatchdogTimer = null;
+      _gpsRetryTimer?.cancel();
+      _gpsRetryTimer = null;
       _trackSaveTimer?.cancel();
       _trackSaveTimer = null;
       if (mounted)
@@ -449,6 +462,7 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
       _trackStarted = DateTime.now();
       _lastFixAt = null;
       _lastFollowAt = null;
+      _lastFollowCenter = null;
       _statusMessage =
           'Recording locally. Keep TrailTrace open for continuous GPS updates.';
     });
@@ -461,12 +475,20 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
       'track.started',
       _trackStarted!.toIso8601String(),
     );
+    _startGpsStream();
+    _showMessage('Recording this route on your phone.');
+  }
+
+  void _startGpsStream() {
+    if (!mounted || !_recording) return;
+    _gpsRetryTimer?.cancel();
+    _gpsRetryTimer = null;
     _gpsSubscription =
         Geolocator.getPositionStream(
           locationSettings: AndroidSettings(
             accuracy: LocationAccuracy.bestForNavigation,
-            distanceFilter: 2,
-            intervalDuration: const Duration(seconds: 1),
+            distanceFilter: 3,
+            intervalDuration: const Duration(seconds: 2),
             maxUpdateAge: const Duration(seconds: 1),
           ),
         ).listen(
@@ -502,10 +524,13 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
             }
           },
           onError: (Object error) {
-            if (mounted) _showMessage('GPS tracking stopped: $error');
+            if (!mounted || !_recording) return;
+            _gpsSubscription = null;
+            _showMessage('GPS updates paused. Reconnecting…');
+            _gpsRetryTimer?.cancel();
+            _gpsRetryTimer = Timer(const Duration(seconds: 5), _startGpsStream);
           },
         );
-    _showMessage('Recording this route on your phone.');
   }
 
   Future<void> _saveTrack() async {
@@ -524,20 +549,51 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
   }
 
   Future<void> _followTo(double lat, double lon) async {
+    final controller = _mapController;
+    if (controller == null || _cameraAnimating) return;
+    final center = LatLng(lat, lon);
     final now = DateTime.now();
     if (_lastFollowAt != null &&
-        now.difference(_lastFollowAt!) < const Duration(seconds: 2)) {
+        now.difference(_lastFollowAt!) < const Duration(seconds: 3)) {
+      return;
+    }
+    if (_lastFollowCenter != null &&
+        _distance(
+              _lastFollowCenter!.latitude,
+              _lastFollowCenter!.longitude,
+              lat,
+              lon,
+            ) <
+            6) {
       return;
     }
     _lastFollowAt = now;
-    await _mapController?.animateCamera(
-      CameraUpdate.newLatLngZoom(LatLng(lat, lon), 16),
-    );
+    _lastFollowCenter = center;
+    _cameraAnimating = true;
+    try {
+      await controller.animateCamera(
+        CameraUpdate.newLatLngZoom(center, 16),
+        duration: const Duration(milliseconds: 650),
+      );
+    } catch (_) {
+      // The map may be reloading its style while GPS tracking continues.
+    } finally {
+      _cameraAnimating = false;
+    }
   }
 
   Future<void> _onStyleLoaded() async {
     _mapStyleLoaded = true;
     _arrowImageInstalled = false;
+    _locationArrow = null;
+    _trackLine = null;
+    _downloadPreview = null;
+    _renderedArrowPosition = null;
+    _renderedArrowHeading = null;
+    _renderedPreviewCenter = null;
+    _renderedPreviewRadiusKm = null;
+    _renderedTrackPointCount = 0;
+    _lastTrackRenderAt = null;
     _scheduleAnnotationRefresh();
   }
 
@@ -558,83 +614,118 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
     }
     _refreshingAnnotations = true;
     try {
-      do {
-        _annotationRefreshAgain = false;
-        if (!_arrowImageInstalled) {
-          final arrowImage = _arrowImage ??= await _createLocationArrowImage();
-          await controller.addImage('trailtrace-location-arrow', arrowImage);
-          _arrowImageInstalled = true;
+      _annotationRefreshAgain = false;
+      if (!_arrowImageInstalled) {
+        final arrowImage = _arrowImage ??= await _createLocationArrowImage();
+        await controller.addImage('trailtrace-location-arrow', arrowImage);
+        _arrowImageInstalled = true;
+      }
+      final position = _position;
+      if (position != null) {
+        final arrowPosition = LatLng(position.latitude, position.longitude);
+        final arrowMoved =
+            _renderedArrowPosition == null ||
+            _distance(
+                  _renderedArrowPosition!.latitude,
+                  _renderedArrowPosition!.longitude,
+                  arrowPosition.latitude,
+                  arrowPosition.longitude,
+                ) >=
+                2;
+        final headingChanged =
+            _renderedArrowHeading == null ||
+            (((_compassHeading - _renderedArrowHeading! + 540) % 360) - 180)
+                    .abs() >=
+                3;
+        final options = SymbolOptions(
+          geometry: arrowPosition,
+          iconImage: 'trailtrace-location-arrow',
+          iconAnchor: 'center',
+          iconRotate: _compassHeading,
+          iconSize: 1,
+        );
+        if (_locationArrow == null) {
+          _locationArrow = await controller.addSymbol(options);
+          _renderedArrowPosition = arrowPosition;
+          _renderedArrowHeading = _compassHeading;
+        } else if (arrowMoved || headingChanged) {
+          await controller.updateSymbol(_locationArrow!, options);
+          _renderedArrowPosition = arrowPosition;
+          _renderedArrowHeading = _compassHeading;
         }
-        final position = _position;
-        if (position != null) {
-          final options = SymbolOptions(
-            geometry: LatLng(position.latitude, position.longitude),
-            iconImage: 'trailtrace-location-arrow',
-            iconAnchor: 'center',
-            iconRotate: _compassHeading,
-            iconSize: 1,
-          );
-          if (_locationArrow == null) {
-            _locationArrow = await controller.addSymbol(options);
-          } else {
-            await controller.updateSymbol(_locationArrow!, options);
-          }
+      }
+      final now = DateTime.now();
+      final trackNeedsRendering =
+          _track.length > 1 &&
+          _track.length != _renderedTrackPointCount &&
+          (_lastTrackRenderAt == null ||
+              now.difference(_lastTrackRenderAt!) >=
+                  const Duration(seconds: 2));
+      if (trackNeedsRendering) {
+        final options = LineOptions(
+          geometry: _visibleTrackGeometry(),
+          lineColor: '#D96C3B',
+          lineWidth: 4,
+        );
+        if (_trackLine == null) {
+          _trackLine = await controller.addLine(options);
+        } else {
+          await controller.updateLine(_trackLine!, options);
         }
-        final now = DateTime.now();
-        final trackNeedsRendering =
-            _track.length > 1 &&
-            _track.length != _renderedTrackPointCount &&
-            (_lastTrackRenderAt == null ||
-                now.difference(_lastTrackRenderAt!) >=
-                    const Duration(seconds: 2));
-        if (trackNeedsRendering) {
-          final options = LineOptions(
-            geometry: _visibleTrackGeometry(),
-            lineColor: '#D96C3B',
-            lineWidth: 4,
-          );
-          if (_trackLine == null) {
-            _trackLine = await controller.addLine(options);
-          } else {
-            await controller.updateLine(_trackLine!, options);
-          }
-          _lastTrackRenderAt = now;
-          _renderedTrackPointCount = _track.length;
-        }
-        final center = _downloadCenter;
-        if (center != null) {
-          final bounds = _boundsAround(
-            center.latitude,
-            center.longitude,
-            _radiusKm,
-          );
-          final southwest = bounds.southwest;
-          final northeast = bounds.northeast;
-          final options = FillOptions(
-            geometry: [
-              [
-                southwest,
-                LatLng(southwest.latitude, northeast.longitude),
-                northeast,
-                LatLng(northeast.latitude, southwest.longitude),
-                southwest,
-              ],
+        _lastTrackRenderAt = now;
+        _renderedTrackPointCount = _track.length;
+      }
+      final center = _downloadCenter;
+      final previewChanged =
+          center != null &&
+          (_downloadPreview == null ||
+              _renderedPreviewCenter == null ||
+              _distance(
+                    _renderedPreviewCenter!.latitude,
+                    _renderedPreviewCenter!.longitude,
+                    center.latitude,
+                    center.longitude,
+                  ) >=
+                  1 ||
+              _renderedPreviewRadiusKm != _radiusKm);
+      if (center != null && previewChanged) {
+        final bounds = _boundsAround(
+          center.latitude,
+          center.longitude,
+          _radiusKm,
+        );
+        final southwest = bounds.southwest;
+        final northeast = bounds.northeast;
+        final options = FillOptions(
+          geometry: [
+            [
+              southwest,
+              LatLng(southwest.latitude, northeast.longitude),
+              northeast,
+              LatLng(northeast.latitude, southwest.longitude),
+              southwest,
             ],
-            fillColor: '#1677F2',
-            fillOpacity: .12,
-            fillOutlineColor: '#1677F2',
-          );
-          if (_downloadPreview == null) {
-            _downloadPreview = await controller.addFill(options);
-          } else {
-            await controller.updateFill(_downloadPreview!, options);
-          }
+          ],
+          fillColor: '#1677F2',
+          fillOpacity: .12,
+          fillOutlineColor: '#1677F2',
+        );
+        if (_downloadPreview == null) {
+          _downloadPreview = await controller.addFill(options);
+        } else {
+          await controller.updateFill(_downloadPreview!, options);
         }
-      } while (_annotationRefreshAgain && mounted);
+        _renderedPreviewCenter = center;
+        _renderedPreviewRadiusKm = _radiusKm;
+      }
     } catch (error) {
       _statusMessage = 'Map overlay could not update: $error';
     } finally {
       _refreshingAnnotations = false;
+      if (_annotationRefreshAgain && mounted) {
+        _annotationRefreshAgain = false;
+        _scheduleAnnotationRefresh();
+      }
     }
   }
 
@@ -1016,6 +1107,7 @@ class _FieldMapScreenState extends State<FieldMapScreen> {
     _compassSubscription?.cancel();
     _annotationRefreshTimer?.cancel();
     _fixWatchdogTimer?.cancel();
+    _gpsRetryTimer?.cancel();
     _trackSaveTimer?.cancel();
     if (_recording) unawaited(_saveTrack());
     unawaited(setOffline(false));
